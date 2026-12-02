@@ -18,6 +18,9 @@ _INDIRECT_SECRET = re.compile(
     r"\bsecrets\s*\[|\btoJSON\s*\(\s*secrets\b|\$\{\{\s*secrets\s*\}\}"
     r"|\bsecrets['\"]?\s*:\s*['\"]?inherit\b", re.IGNORECASE,
 )
+_UNTRUSTED_EXPRESSION = re.compile(
+    r"\$\{\{[^}]*\b(?:github\.event\.|github\.head_ref|inputs\.)", re.IGNORECASE,
+)
 _ALL_PERMISSIONS = re.compile(r"\bpermissions['\"]?\s*:\s*['\"]?(?:read|write)-all\b", re.IGNORECASE)
 _LOCAL_WORKFLOW = re.compile(r"\buses['\"]?\s*:\s*['\"]?\./", re.IGNORECASE)
 _SCHEDULE_KEY = re.compile(r"^[ \t]*['\"]?schedule['\"]?[ \t]*:", re.MULTILINE)
@@ -341,13 +344,17 @@ def _structure_checks(name, workflow, reasons):
         reasons.add("publish-write-scopes")
 
 
-def _text_checks(name, text, reasons):
-    lower = text.lower()
-    reasons.update(rule for rule in _FORBIDDEN if rule in lower)
+def _secret_checks(text, reasons):
     if any(match[1] != "GITHUB_TOKEN" for match in _SECRET_FIELD.finditer(text)):
         reasons.add("secret-reference")
     if _INDIRECT_SECRET.search(text):
         reasons.add("indirect-secrets")
+
+
+def _text_checks(name, text, reasons):
+    lower = text.lower()
+    reasons.update(rule for rule in _FORBIDDEN if rule in lower)
+    _secret_checks(text, reasons)
     if _ALL_PERMISSIONS.search(text):
         reasons.add("permissions-all")
     if _LOCAL_WORKFLOW.search(text):
@@ -359,8 +366,12 @@ def _text_checks(name, text, reasons):
 
 
 def check_workflow(name, source):
-    lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
     reasons = set()
+    # GitHub expands expressions even on lines that look like comments in run blocks.
+    _secret_checks(source, reasons)
+    if _UNTRUSTED_EXPRESSION.search(source):
+        reasons.add("untrusted-expression")
+    lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
     _text_checks(name, "\n".join(lines), reasons)
     try:
         workflow = _BlockParser(lines).parse()
