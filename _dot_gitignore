@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+# Deploy-time material must never be committed.
+config.json
+*.pem
+*.key
+*.token
+secrets/
+.env
+.env.*

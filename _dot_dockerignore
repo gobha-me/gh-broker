@@ -1,0 +1,6 @@
+# Allowlist: only the package is copied. Everything else is ignored.
+*
+!ghbroker/
+!ghbroker/**
+**/__pycache__/
+**/*.pyc

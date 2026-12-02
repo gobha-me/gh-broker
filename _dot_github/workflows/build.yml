@@ -1,0 +1,75 @@
+# Agent: Argus (Grok Bot)
+# Read-only image build and smoke. contents:read only; no registry login, no push, no attestation.
+name: build
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    # Required check name: "build".
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.37.1
+          driver-opts: image=moby/buildkit:v0.33.0@sha256:6c2fa84a6b61ccd72899dde4239f8d5717f05f9a8ca6f3cad185fb1a95a94de3
+      - name: Build locally (no push, no login)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          context: .
+          file: Dockerfile.gh-audit-detector
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: gh-audit-detector:ci-local
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Image shape (entrypoint contract)
+        run: |
+          set -euo pipefail
+          img=gh-audit-detector:ci-local
+          [ "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$img")" = '["python","-m","ghbroker.detector"]' ]
+          cmd=$(docker image inspect --format '{{json .Config.Cmd}}' "$img")
+          [ "$cmd" = 'null' ] || [ "$cmd" = '[]' ]
+          [ "$(docker image inspect --format '{{.Config.User}}' "$img")" = '65532:65532' ]
+          # no key, id or deployment file is baked in
+          docker run --rm --network none --read-only --user 65532:65532 --entrypoint python "$img" -c '
+          import os, sys
+          bad = [p for p in ("/app/config.json", "/app/key.pem", "/run/secrets", "/var/run/gh-app") if os.path.exists(p)]
+          sys.exit(1 if bad else 0)'
+      - name: Smoke the image (no network, no secrets)
+        run: |
+          set -euo pipefail
+          img=gh-audit-detector:ci-local
+          run() { docker run --rm --network none --read-only --user 65532:65532 --tmpfs /tmp:rw,nosuid,nodev,size=16m "$@"; }
+          # 1) no arguments: refuse, nothing on stdout, exactly one stderr line
+          set +e; run "$img" >out.txt 2>err.txt; rc=$?; set -e
+          [ "$rc" = 2 ] && [ ! -s out.txt ] && [ "$(cat err.txt)" = "REFUSED-NO-CONFIG" ]
+          # 2) any other flag: refuse the same way
+          set +e; run "$img" --key /x --app-id-file /y --installation-id-file /z --extra >out.txt 2>err.txt; rc=$?; set -e
+          [ "$rc" = 2 ] && [ ! -s out.txt ] && [ "$(cat err.txt)" = "REFUSED-NO-CONFIG" ]
+          # 3) three files that other users can read: refuse on the mode before reading any content
+          d=$(mktemp -d)
+          printf '123456\n' > "$d/app_id"; printf '654321\n' > "$d/installation_id"; printf 'not a key\n' > "$d/key"
+          chmod 0755 "$d"; chmod 0644 "$d/app_id" "$d/installation_id" "$d/key"
+          set +e
+          run -v "$d:/smoke:ro" "$img" --key /smoke/key --app-id-file /smoke/app_id --installation-id-file /smoke/installation_id >out.txt 2>err.txt
+          rc=$?
+          set -e
+          [ "$rc" = 2 ] && [ "$(cat err.txt)" = "REFUSED:file-mode" ]
+          ! grep -q 'not a key' out.txt err.txt
+          rm -rf "$d" out.txt err.txt

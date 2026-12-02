@@ -1,0 +1,11 @@
+# Pin the image by the attested digest from CI. Tags can move.
+# Rebuild monthly and on a base-image advisory.
+# Build one role per image.
+# Base image is python:3.13-slim-bookworm.
+FROM python@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY ghbroker /app/ghbroker
+RUN find /app/ghbroker -type f ! -name '*.pyc' | LC_ALL=C sort | xargs sha256sum > /app/SHA256SUMS.code && chmod 0444 /app/SHA256SUMS.code
+USER 65532:65532
+ENTRYPOINT ["python", "-m", "ghbroker.detector"]

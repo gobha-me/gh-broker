@@ -1,0 +1,2 @@
+# Bump this file in a reviewed PR to rebuild the image (e.g. after a base-image advisory).
+last-reason: initial

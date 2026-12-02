@@ -1,0 +1,122 @@
+# Agent: Argus (Grok Bot)
+# Read-only CI. Read-only token, no secrets, no network calls. Workflow changes go through the workflow-file review path.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ci:
+    # Required check name: "ci". Offline only.
+    name: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Pins are digests, not tags
+        run: |
+          set -euo pipefail
+          # every image FROM must be pinned by sha256 digest; every workflow 'uses:' by a 40-hex commit SHA
+          bad=$(grep -hE '^FROM ' Dockerfile.* | grep -vE '@sha256:[0-9a-f]{64}' || true)
+          [ -z "$bad" ] || { echo "unpinned FROM: $bad"; exit 1; }
+          # python:3.13-slim-bookworm, digest verified on the registry 2026-12-02
+          [ "$(grep -hE '^FROM ' Dockerfile.* | grep -cvE '^FROM python@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3( |$)')" = 0 ]
+          bad=$(grep -hE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE '@[0-9a-f]{40}( |$)' || true)
+          [ -z "$bad" ] || { echo "unpinned action: $bad"; exit 1; }
+      - name: Workflow invariants
+        run: |
+          set -euo pipefail
+          python scripts/check-workflows.py
+      - name: Byte-compile and refuse-without-config check
+        run: |
+          set -euo pipefail
+          python -m compileall -q ghbroker scripts
+          set +e
+          python -m ghbroker.detector >out.txt 2>err.txt
+          rc=$?
+          set -e
+          [ "$rc" = 2 ]
+          [ ! -s out.txt ]
+          [ "$(cat err.txt)" = "REFUSED-NO-CONFIG" ]
+          rm -f out.txt err.txt
+      - name: No process execution or dynamic code (AST lint)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          # The package never executes anything. No exec-capable module, no os exec/spawn/system/popen,
+          # no eval/exec/compile/__import__, no getattr with a computed name, in ANY file. AST based, so
+          # spacing, comma imports, aliases, from-imports and string tricks do not matter.
+          import ast, glob, sys
+          EXEC_MODS = {"subprocess", "pty", "multiprocessing", "ctypes", "cffi", "pexpect", "sh", "plumbum",
+                       "commands", "popen2", "importlib", "runpy", "code", "pdb", "asyncio"}
+          OS_EXEC = {"system", "popen", "fork", "forkpty", "startfile", "dup2", "posix_spawn", "posix_spawnp"}
+          OS_PREFIX = ("exec", "spawn")
+          DYN = {"eval", "exec", "compile", "__import__"}
+          bad = []
+          def os_exec(n): return n in OS_EXEC or n.startswith(OS_PREFIX)
+          paths = sorted(glob.glob("ghbroker/**/*.py", recursive=True))
+          if not paths:
+              bad.append("no ghbroker python files")
+          for path in paths:
+              tree = ast.parse(open(path, encoding="utf-8").read())
+              for n in ast.walk(tree):
+                  mods = []
+                  if isinstance(n, ast.Import): mods = [a.name.split(".")[0] for a in n.names]
+                  if isinstance(n, ast.ImportFrom):
+                      mods = [(n.module or "").split(".")[0]]
+                      if mods[0] in ("os", "posix") and any(os_exec(a.name) for a in n.names):
+                          bad.append("%s:%d from-import of an os exec function" % (path, n.lineno))
+                  for m in mods:
+                      if m in EXEC_MODS: bad.append("%s:%d exec-capable module %s" % (path, n.lineno, m))
+                  if isinstance(n, ast.Call):
+                      f = n.func
+                      if isinstance(f, ast.Name) and f.id in DYN: bad.append("%s:%d dynamic code call %s" % (path, n.lineno, f.id))
+                      if isinstance(f, ast.Name) and f.id == "getattr" and not (len(n.args) >= 2 and isinstance(n.args[1], ast.Constant)):
+                          bad.append("%s:%d getattr with a computed name" % (path, n.lineno))
+                      if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("os", "posix") and os_exec(f.attr):
+                          bad.append("%s:%d os.%s" % (path, n.lineno, f.attr))
+          for b in bad: print("RED", b)
+          sys.exit(1 if bad else 0)
+          PY
+      - name: No deployment details, hostnames, IPs or secrets in the tree
+        run: |
+          set -euo pipefail
+          # Whole checkout, every file, no exemptions (workflows, scripts, tests, docs included).
+          python scripts/scan-cluster-details.py
+      - name: Unit tests (offline, stdlib only)
+        env:
+          GH_BROKER_TEST_NO_NETWORK: "1"
+        run: |
+          set -euo pipefail
+          # The tests arrive by a separate PR from an independent session (C6). Until then this step passes
+          # only inside a fixed grace period (cutoff literal 1797465599 = 2026-12-16 23:59:59 UTC); after it,
+          # a missing tests/ FAILS. An empty tests/ also fails (unittest discover exits 5 when it finds nothing).
+          if [ -d tests ]; then
+            python -m unittest discover -s tests -v
+          elif [ "$(date -u +%s)" -le 1797465599 ]; then
+            echo "no tests/ yet (C6): grace until 2026-12-16 23:59:59 UTC"
+          else
+            echo "tests/ missing after the grace period"; exit 1
+          fi
+      - name: Static audit (endpoint table)
+        run: |
+          set -euo pipefail
+          # Once tests/ exists the audit is REQUIRED and must run: no skip.
+          if [ -d tests ]; then
+            test -f tests/audit_endpoints.py || { echo "tests/ exists but tests/audit_endpoints.py is missing"; exit 1; }
+            python tests/audit_endpoints.py
+          elif [ "$(date -u +%s)" -le 1797465599 ]; then
+            echo "no tests/ yet (C6): grace until 2026-12-16 23:59:59 UTC"
+          else
+            echo "tests/ missing after the grace period"; exit 1
+          fi
